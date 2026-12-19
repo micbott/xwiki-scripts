@@ -1,0 +1,371 @@
+{{velocity}}
+## Use a dedicated XWiki 2.1 page restricted to trusted wiki admins for view and edit.
+## scanLimit controls timing only. Explicitly confirmed actions are LIVE even at 100.
+
+## ------------------------------------------------------------
+## Configuration
+## ------------------------------------------------------------
+
+#set ($scanLimit = 100)
+#set ($reviewDays = 100)
+#set ($maxResults = 50)
+#set ($allowDisable = true)
+
+## ------------------------------------------------------------
+## Permissions and configuration validation
+## ------------------------------------------------------------
+
+#if (!$xwiki.hasWikiAdminRights() || !$xcontext.userReference)
+Wiki administrators only.
+#elseif ($scanLimit < 0 || $reviewDays < 1 || $maxResults < 1 || $maxResults > 50)
+Invalid report settings.
+#else
+
+## ------------------------------------------------------------
+## Initialisation
+## ------------------------------------------------------------
+
+#set ($started = $datetool.systemTime)
+#set ($cal = $datetool.systemCalendar)
+#set ($delta = 0 - $reviewDays)
+#set ($discard = $cal.add(5, $delta))
+#set ($cutoff = $cal.time)
+#set ($stream = $services.component.getInstance('org.xwiki.eventstream.EventStream'))
+#set ($dated = $collectiontool.getSortedMap())
+#set ($rows = [])
+#set ($checked = 0)
+#set ($skipped = 0)
+
+## ------------------------------------------------------------
+## Request handling and CSRF protection
+## ------------------------------------------------------------
+
+#set ($mode = "$!request.getParameter('ctaoStep')")
+#set ($target = "$!request.getParameter('ctaoProfile')")
+#set ($post = ($request.getMethod() == 'POST'))
+#set ($doing = ($mode == 'review' || $mode == 'disable'))
+#set ($url = $escapetool.xml($doc.getURL('view')))
+#set ($canAct = ($allowDisable && $xcontext.action == 'view'))
+#set ($valid = false)
+
+#if ($doing && $post && $canAct && $target != '' && $request.getParameter('form_token'))
+#set ($valid = $services.csrf.isTokenValid($request.getParameter('form_token')))
+#end
+
+#if (($mode != '' && !$valid) || !$stream || $dated.size() != 0)
+Invalid request or report unavailable. No action taken.
+#else
+
+## ------------------------------------------------------------
+## Retrieve eligible user accounts
+## ------------------------------------------------------------
+
+## Include enabled accounts created before the cutoff.
+## Exclude accounts with OIDC consent records.
+
+#set ($xwql = "select distinct doc.fullName from Document doc, doc.object(XWiki.XWikiUsers) as u where u.active = 1 and doc.creationDate < :cutoff and doc.fullName not in (select distinct obj2.name from BaseObject as obj2 where obj2.className = 'XWiki.OIDC.ConsentClass') order by doc.fullName")
+
+#set ($q = $services.query.xwql($xwql).bindValue('cutoff', $cutoff))
+
+#if ($scanLimit > 0)
+#set ($q = $q.setLimit($scanLimit))
+#end
+
+#set ($profiles = $q.execute())
+
+## ------------------------------------------------------------
+## Retrieve the latest recorded event for each account
+## ------------------------------------------------------------
+
+#foreach ($name in $profiles)
+#if (!$doing || $name.equals($target))
+
+#set ($checked = $checked + 1)
+#set ($ref = false)
+#set ($key = false)
+#set ($ref = $services.model.resolveDocument($name))
+#set ($key = $services.model.serialize($ref, 'default'))
+
+#if (!$ref || !$key)
+#set ($skipped = $skipped + 1)
+#else
+
+#set ($query = $services.query.xwql('where event.user = :user order by event.date desc'))
+#set ($events = false)
+#set ($events = $stream.searchEvents($query.bindValue('user', $key).setLimit(1)))
+#set ($latest = false)
+
+#if ($events == false || $events.size() > 1)
+
+#set ($skipped = $skipped + 1)
+
+#elseif ($events.size() == 0)
+
+## No recorded events.
+## These accounts appear first in the report.
+
+#set ($discard = $rows.add({'profile': $name, 'when': 'No retained event', 'stamp': 'none'}))
+
+#else
+
+#set ($latest = $events.get(0).getDate())
+
+#if (!$latest)
+
+#set ($skipped = $skipped + 1)
+
+#elseif ($latest.before($cutoff))
+
+## Only include accounts whose latest event predates the cutoff.
+## Group identical timestamps to preserve all matching accounts.
+
+#set ($stamp = $latest.getTime())
+
+#if (!$dated.containsKey($stamp))
+#set ($discard = $dated.put($stamp, []))
+#end
+
+#set ($when = $datetool.format('yyyy-MM-dd HH:mm:ss', $latest))
+
+#set ($discard = $dated.get($stamp).add({'profile': $name, 'when': $when, 'stamp': "$stamp"}))
+
+#end
+#end
+#end
+#end
+#end
+
+## ------------------------------------------------------------
+## Sort results and apply the display limit
+## ------------------------------------------------------------
+
+#set ($undated = $rows.size())
+
+#foreach ($group in $dated.values())
+#set ($discard = $rows.addAll($group))
+#end
+
+#set ($matches = $rows.size())
+#set ($shown = $matches)
+
+#if ($shown > $maxResults)
+#set ($shown = $maxResults)
+#end
+
+#set ($elapsed = $datetool.systemTime - $started)
+
+## ------------------------------------------------------------
+## Report header and execution statistics
+## ------------------------------------------------------------
+
+{{html wiki="false"}}
+#if (!$doing)
+
+<h2>No recorded events in the last $reviewDays days</h2>
+
+<p>
+Examined <strong>$checked</strong>
+· No retained event $undated
+· Matches $matches
+· Shown $shown
+· Skipped $skipped
+· Scan time ${elapsed} ms
+</p>
+
+#if ($scanLimit > 0)
+<p>Limited to the first $scanLimit eligible accounts alphabetically.</p>
+#end
+
+#if ($checked != $profiles.size() || $skipped > 0)
+<p class="warningmessage">
+Incomplete scan. Some accounts could not be checked.
+</p>
+#end
+
+#if ($canAct)
+<p>
+<strong>Live actions.</strong>
+Page reads may leave no event. Verify access needs before confirming.
+</p>
+#end
+
+#elseif ($matches != 1 || $checked != 1 || $skipped != 0)
+
+<p class="warningmessage">
+Account unavailable, outside the scan or no longer eligible.
+No action taken.
+</p>
+
+#end
+
+## ------------------------------------------------------------
+## Results table
+## ------------------------------------------------------------
+
+#if ($shown > 0 && (!$doing || ($matches == 1 && $checked == 1 && $skipped == 0)))
+
+<table class="table table-striped">
+<thead>
+<tr>
+<th>User profile</th>
+<th>Last recorded event</th>
+<th>Action</th>
+</tr>
+</thead>
+<tbody>
+
+#foreach ($row in $rows.subList(0, $shown))
+
+#set ($name = $row.profile)
+#set ($ref = false)
+#set ($key = false)
+#set ($ref = $services.model.resolveDocument($name))
+#set ($key = $services.model.serialize($ref, 'default'))
+
+## Preserve the complete internal XWiki identifier.
+
+#set ($label = $escapetool.xml($name))
+
+## Remove the XWiki. prefix for display purposes only.
+
+#set ($displayName = $label)
+
+#if ($name.startsWith('XWiki.'))
+#set ($displayName = $escapetool.xml($name.substring(6)))
+#end
+
+## Check whether the target account is a wiki administrator.
+
+#set ($admin = true)
+#set ($admin = $services.security.authorization.hasAccess('admin', $ref, $ref.wikiReference))
+
+<tr>
+
+<td>
+<a href="$escapetool.xml($xwiki.getURL($name, 'view'))">$displayName</a>
+</td>
+
+<td>$escapetool.xml($row.when)</td>
+
+<td>
+
+## ------------------------------------------------------------
+## Read-only mode and protected accounts
+## ------------------------------------------------------------
+
+#if (!$canAct)
+
+Read only
+
+#elseif (!$ref || !$key || !$ref.wikiReference || $ref.equals($xcontext.userReference) || $admin != false || $name == 'XWiki.Admin' || $name == 'XWiki.XWikiGuest' || $name == 'XWiki.superadmin')
+
+Protected
+
+#elseif (!$doing)
+
+## ------------------------------------------------------------
+## Individual Disable button
+## ------------------------------------------------------------
+
+<form method="post" action="$url">
+<input type="hidden" name="form_token" value="$escapetool.xml($services.csrf.getToken())" />
+<input type="hidden" name="ctaoStep" value="review" />
+<input type="hidden" name="ctaoProfile" value="$label" />
+<button type="submit" class="btn btn-danger btn-sm">Disable…</button>
+</form>
+
+#elseif ($valid && $post && $name.equals($target))
+
+## ------------------------------------------------------------
+## Validate the selected profile
+## ------------------------------------------------------------
+
+#set ($profileDoc = false)
+#set ($profileDoc = $xwiki.getDocument($ref))
+#set ($version = $profileDoc.version)
+
+#if (!$profileDoc || $profileDoc.isNew() || !$version || !$profileDoc.documentReference.equals($ref))
+
+Profile unavailable. No action taken.
+
+#elseif ($mode == 'review')
+
+## ------------------------------------------------------------
+## Confirmation page
+## ------------------------------------------------------------
+
+<p>
+Disable XWiki access for <strong>$label</strong>?
+Readers may have no recorded events.
+</p>
+
+<form method="post" action="$url">
+
+<input type="hidden" name="form_token" value="$escapetool.xml($services.csrf.getToken())" />
+<input type="hidden" name="ctaoStep" value="disable" />
+<input type="hidden" name="ctaoProfile" value="$label" />
+<input type="hidden" name="ctaoVersion" value="$escapetool.xml($version)" />
+<input type="hidden" name="ctaoStamp" value="$escapetool.xml($row.stamp)" />
+
+<button type="submit" class="btn btn-danger">
+Confirm disable $label
+</button>
+
+<a class="btn btn-default" href="$url">Cancel</a>
+
+</form>
+
+## ------------------------------------------------------------
+## Execute the confirmed disable operation
+## ------------------------------------------------------------
+
+#elseif ($mode == 'disable' && $version.equals($request.getParameter('ctaoVersion')) && $row.stamp.equals($request.getParameter('ctaoStamp')))
+
+#set ($account = false)
+#set ($account = $xwiki.getUser($key))
+
+#if ($account && $account.isDisabled() == false)
+
+#set ($discard = $account.setDisabledStatus(true))
+
+#if ($xwiki.getUser($key).isDisabled())
+
+<strong>Disabled $label in XWiki.</strong>
+
+#else
+
+Could not verify the change. Check the user profile.
+
+#end
+
+#else
+
+Account already disabled or unavailable.
+
+#end
+
+#else
+
+Profile or event history changed. No action taken.
+
+#end
+#end
+
+</td>
+</tr>
+
+#end
+
+</tbody>
+</table>
+
+#end
+
+#if ($doing)
+<p><a href="$url">Return to the report</a></p>
+#end
+
+{{/html}}
+#end
+#end
+{{/velocity}}
