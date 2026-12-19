@@ -1,30 +1,32 @@
 {{velocity}}
+{{html wiki="false"}}
+## Keep scan whitespace inside HTML so it cannot produce empty wiki paragraphs.
 ## Use a dedicated XWiki 2.1 page restricted to trusted wiki admins for view and edit.
-## scanLimit controls timing only. Explicitly confirmed actions are LIVE even at 100.
-
+## scanLimit restricts the alphabetical scan. Confirmed actions are LIVE even at 100.
+##
 ## ------------------------------------------------------------
 ## Configuration
 ## ------------------------------------------------------------
-
+##
 #set ($scanLimit = 100)
 #set ($reviewDays = 100)
 #set ($maxResults = 50)
 #set ($allowDisable = true)
-
+##
 ## ------------------------------------------------------------
 ## Permissions and configuration validation
 ## ------------------------------------------------------------
-
+##
 #if (!$xwiki.hasWikiAdminRights() || !$xcontext.userReference)
-Wiki administrators only.
+<p>Wiki administrators only.</p>
 #elseif ($scanLimit < 0 || $reviewDays < 1 || $maxResults < 1 || $maxResults > 50)
-Invalid report settings.
+<p>Invalid report settings.</p>
 #else
-
+##
 ## ------------------------------------------------------------
 ## Initialisation
 ## ------------------------------------------------------------
-
+##
 #set ($started = $datetool.systemTime)
 #set ($cal = $datetool.systemCalendar)
 #set ($delta = 0 - $reviewDays)
@@ -35,132 +37,141 @@ Invalid report settings.
 #set ($rows = [])
 #set ($checked = 0)
 #set ($skipped = 0)
-
+##
 ## ------------------------------------------------------------
 ## Request handling and CSRF protection
 ## ------------------------------------------------------------
-
+##
 #set ($mode = "$!request.getParameter('ctaoStep')")
-#set ($target = "$!request.getParameter('ctaoProfile')")
+#set ($targets = [])
 #set ($post = ($request.getMethod() == 'POST'))
 #set ($doing = ($mode == 'review' || $mode == 'disable'))
 #set ($url = $escapetool.xml($doc.getURL('view')))
 #set ($canAct = ($allowDisable && $xcontext.action == 'view'))
 #set ($valid = false)
-
-#if ($doing && $post && $canAct && $target != '' && $request.getParameter('form_token'))
+##
+#if ($doing && $post && $canAct && $request.getParameter('form_token'))
+#if ($request.getParameterValues('ctaoStep').size() == 1 && $request.getParameterValues('form_token').size() == 1)
 #set ($valid = $services.csrf.isTokenValid($request.getParameter('form_token')))
 #end
-
-#if (($mode != '' && !$valid) || !$stream || $dated.size() != 0)
-Invalid request or report unavailable. No action taken.
+#end
+##
+## Validate the entire submission before any writes.
+#if ($valid)
+#set ($submitted = $request.getParameterValues('ctaoProfile'))
+#if (!$submitted || $submitted.size() < 1 || $submitted.size() > $maxResults)
+#set ($valid = false)
 #else
-
+#foreach ($target in $submitted)
+#if (!$target || $target.trim() == '' || $targets.contains($target))
+#set ($valid = false)
+#else
+#set ($discard = $targets.add($target))
+#end
+#end
+#end
+#end
+##
+## Key the review data by full profile name since event sorting may change.
+#if ($valid && $mode == 'disable')
+#foreach ($target in $targets)
+#foreach ($field in ["ctaoVersion.$target", "ctaoStamp.$target"])
+#if (!$request.getParameter($field) || $request.getParameterValues($field).size() != 1)
+#set ($valid = false)
+#end
+#end
+#end
+#end
+##
+#if (($mode != '' && !$valid) || !$stream || $dated.size() != 0)
+<p>Invalid request or report unavailable. No action taken.</p>
+#if ($mode == 'review' && !$request.getParameter('ctaoProfile'))
+<p>Select at least one account.</p>
+#end
+<a href="$url">Return to the report</a>
+#else
+##
 ## ------------------------------------------------------------
 ## Retrieve eligible user accounts
 ## ------------------------------------------------------------
-
+##
 ## Include enabled accounts created before the cutoff.
 ## Exclude accounts with OIDC consent records.
-
+##
 #set ($xwql = "select distinct doc.fullName from Document doc, doc.object(XWiki.XWikiUsers) as u where u.active = 1 and doc.creationDate < :cutoff and doc.fullName not in (select distinct obj2.name from BaseObject as obj2 where obj2.className = 'XWiki.OIDC.ConsentClass') order by doc.fullName")
-
+##
 #set ($q = $services.query.xwql($xwql).bindValue('cutoff', $cutoff))
-
+##
 #if ($scanLimit > 0)
 #set ($q = $q.setLimit($scanLimit))
 #end
-
+##
 #set ($profiles = $q.execute())
-
+##
 ## ------------------------------------------------------------
 ## Retrieve the latest recorded event for each account
 ## ------------------------------------------------------------
-
+##
 #foreach ($name in $profiles)
-#if (!$doing || $name.equals($target))
-
+#if (!$doing || $targets.contains($name))
 #set ($checked = $checked + 1)
 #set ($ref = false)
 #set ($key = false)
 #set ($ref = $services.model.resolveDocument($name))
 #set ($key = $services.model.serialize($ref, 'default'))
-
 #if (!$ref || !$key)
 #set ($skipped = $skipped + 1)
 #else
-
 #set ($query = $services.query.xwql('where event.user = :user order by event.date desc'))
 #set ($events = false)
 #set ($events = $stream.searchEvents($query.bindValue('user', $key).setLimit(1)))
 #set ($latest = false)
-
 #if ($events == false || $events.size() > 1)
-
 #set ($skipped = $skipped + 1)
-
 #elseif ($events.size() == 0)
-
 ## No recorded events.
 ## These accounts appear first in the report.
-
 #set ($discard = $rows.add({'profile': $name, 'when': 'No retained event', 'stamp': 'none'}))
-
 #else
-
 #set ($latest = $events.get(0).getDate())
-
 #if (!$latest)
-
 #set ($skipped = $skipped + 1)
-
 #elseif ($latest.before($cutoff))
-
 ## Only include accounts whose latest event predates the cutoff.
 ## Group identical timestamps to preserve all matching accounts.
-
 #set ($stamp = $latest.getTime())
-
 #if (!$dated.containsKey($stamp))
 #set ($discard = $dated.put($stamp, []))
 #end
-
 #set ($when = $datetool.format('yyyy-MM-dd HH:mm:ss', $latest))
-
 #set ($discard = $dated.get($stamp).add({'profile': $name, 'when': $when, 'stamp': "$stamp"}))
-
 #end
 #end
 #end
 #end
 #end
-
 ## ------------------------------------------------------------
 ## Sort results and apply the display limit
 ## ------------------------------------------------------------
-
 #set ($undated = $rows.size())
-
 #foreach ($group in $dated.values())
 #set ($discard = $rows.addAll($group))
 #end
-
 #set ($matches = $rows.size())
 #set ($shown = $matches)
-
+##
 #if ($shown > $maxResults)
 #set ($shown = $maxResults)
 #end
-
+##
 #set ($elapsed = $datetool.systemTime - $started)
-
+##
 ## ------------------------------------------------------------
 ## Report header and execution statistics
 ## ------------------------------------------------------------
-
-{{html wiki="false"}}
+##
 #if (!$doing)
-
+##
 <h2>No recorded events in the last $reviewDays days</h2>
 
 <p>
@@ -189,30 +200,61 @@ Page reads may leave no event. Verify access needs before confirming.
 </p>
 #end
 
-#elseif ($matches != 1 || $checked != 1 || $skipped != 0)
-
-<p class="warningmessage">
-Account unavailable, outside the scan or no longer eligible.
-No action taken.
-</p>
-
+#elseif ($mode == 'review')
+<h2>Review selected accounts ($targets.size())</h2>
+<p>Only accounts marked "Ready to disable" will lose XWiki access.
+Page reads may leave no event. Verify access needs before confirming.</p>
+#else
+<h2>Disable results ($targets.size())</h2>
 #end
 
 ## ------------------------------------------------------------
-## Results table
+## One form per step. Include missing targets in the outcome.
 ## ------------------------------------------------------------
 
-#if ($shown > 0 && (!$doing || ($matches == 1 && $checked == 1 && $skipped == 0)))
+#set ($ready = 0)
+#set ($form = ($canAct && $mode != 'disable' && $shown > 0))
+#if ($form)
+<form method="post" action="$url">
+<input type="hidden" name="form_token" value="$escapetool.xml($services.csrf.getToken())" />
+#if (!$doing)
+<input type="hidden" name="ctaoStep" value="review" />
+<button type="submit" class="btn btn-danger">Disable selected…</button>
+#else
+<input type="hidden" name="ctaoStep" value="disable" />
+#end
+#end
 
+#if ($shown > 0 || $doing)
 <table class="table table-striped">
 <thead>
 <tr>
 <th>User profile</th>
 <th>Last recorded event</th>
-<th>Action</th>
+#if ($doing)
+<th>Status</th>
+#else
+<th>Select</th>
+#end
 </tr>
 </thead>
 <tbody>
+
+#if ($doing)
+#set ($found = [])
+#foreach ($row in $rows)
+#set ($discard = $found.add($row.profile))
+#end
+#foreach ($target in $targets)
+#if (!$found.contains($target))
+<tr>
+<td>$escapetool.xml($target)</td>
+<td>—</td>
+<td>Skipped: unavailable, outside the scan or no longer eligible.</td>
+</tr>
+#end
+#end
+#end
 
 #foreach ($row in $rows.subList(0, $shown))
 
@@ -230,7 +272,7 @@ No action taken.
 
 #set ($displayName = $label)
 
-#if ($name.startsWith('XWiki.'))
+#if (!$doing && $name.startsWith('XWiki.'))
 #set ($displayName = $escapetool.xml($name.substring(6)))
 #end
 
@@ -263,26 +305,16 @@ Protected
 
 #elseif (!$doing)
 
-## ------------------------------------------------------------
-## Individual Disable button
-## ------------------------------------------------------------
+<input type="checkbox" name="ctaoProfile" value="$label" aria-label="Select $label" />
 
-<form method="post" action="$url">
-<input type="hidden" name="form_token" value="$escapetool.xml($services.csrf.getToken())" />
-<input type="hidden" name="ctaoStep" value="review" />
-<input type="hidden" name="ctaoProfile" value="$label" />
-<button type="submit" class="btn btn-danger btn-sm">Disable…</button>
-</form>
-
-#elseif ($valid && $post && $name.equals($target))
-
-## ------------------------------------------------------------
-## Validate the selected profile
-## ------------------------------------------------------------
+#else
 
 #set ($profileDoc = false)
 #set ($profileDoc = $xwiki.getDocument($ref))
+#set ($version = false)
+#if ($profileDoc)
 #set ($version = $profileDoc.version)
+#end
 
 #if (!$profileDoc || $profileDoc.isNew() || !$version || !$profileDoc.documentReference.equals($ref))
 
@@ -291,35 +323,16 @@ Profile unavailable. No action taken.
 #elseif ($mode == 'review')
 
 ## ------------------------------------------------------------
-## Confirmation page
+## Submit only the accounts shown as ready.
 ## ------------------------------------------------------------
 
-<p>
-Disable XWiki access for <strong>$label</strong>?
-Readers may have no recorded events.
-</p>
-
-<form method="post" action="$url">
-
-<input type="hidden" name="form_token" value="$escapetool.xml($services.csrf.getToken())" />
-<input type="hidden" name="ctaoStep" value="disable" />
+#set ($ready = $ready + 1)
+Ready to disable
 <input type="hidden" name="ctaoProfile" value="$label" />
-<input type="hidden" name="ctaoVersion" value="$escapetool.xml($version)" />
-<input type="hidden" name="ctaoStamp" value="$escapetool.xml($row.stamp)" />
+<input type="hidden" name="ctaoVersion.$label" value="$escapetool.xml($version)" />
+<input type="hidden" name="ctaoStamp.$label" value="$escapetool.xml($row.stamp)" />
 
-<button type="submit" class="btn btn-danger">
-Confirm disable $label
-</button>
-
-<a class="btn btn-default" href="$url">Cancel</a>
-
-</form>
-
-## ------------------------------------------------------------
-## Execute the confirmed disable operation
-## ------------------------------------------------------------
-
-#elseif ($mode == 'disable' && $version.equals($request.getParameter('ctaoVersion')) && $row.stamp.equals($request.getParameter('ctaoStamp')))
+#elseif ($mode == 'disable' && $version.equals($request.getParameter("ctaoVersion.$name")) && $row.stamp.equals($request.getParameter("ctaoStamp.$name")))
 
 #set ($account = false)
 #set ($account = $xwiki.getUser($key))
@@ -361,11 +374,24 @@ Profile or event history changed. No action taken.
 
 #end
 
-#if ($doing)
+#if ($mode == 'review')
+#if ($ready > 0)
+<button type="submit" class="btn btn-danger">Confirm disable ($ready)</button>
+#else
+<p>No accounts can be disabled.</p>
+#end
+<a class="btn btn-default" href="$url">Cancel</a>
+#end
+
+#if ($form)
+</form>
+#end
+
+#if ($mode == 'disable')
 <p><a href="$url">Return to the report</a></p>
 #end
 
+#end
+#end
 {{/html}}
-#end
-#end
 {{/velocity}}
